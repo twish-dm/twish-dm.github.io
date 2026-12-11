@@ -69,7 +69,7 @@
   </div>
   <div id="legend">
     Тяни от своего танка — путь, по пустой клетке — стена.
-    <br><i style="background:#ffcf3a"></i>Шквал ×3 <i style="background:#4fd2ff"></i>Рельса насквозь, 1×/ход <i style="background:#c58bff"></i>Мортира 3×3, 1×/ход
+    <br><i style="background:#ffcf3a"></i>Пулемёт — очередь <i style="background:#4fd2ff"></i>Рельса насквозь, 1×/ход <i style="background:#c58bff"></i>Мортира 3×3, 1×/ход · каждая пушка — 50% HP за ход
   </div>
 </div>
 
@@ -82,17 +82,21 @@ const CONFIG = {
   COLS: 12, ROWS: 26,
   TANKS_PER_SIDE: 3,
   SPAWN_ROWS: 3,
-  TANK_HP: 12,                   // было 3 при том же уроне — урон по танкам фактически в 4 раза меньше
+  TANK_HP: 100,
   CONE_ANGLE: 35,                // полуугол конуса обзора, градусов в каждую сторону от «вперёд»
   VISION_MODE: 'cone',           // 'cross' — только прямые линии; 'cone' — прямые + конус ±CONE_ANGLE вперёд (игрок вверх, бот вниз)
   CONE_RANGE: Infinity,          // глубина конуса (клеток вперёд)
   HIDE_ENEMY_WALLS: false,
   MAP_BLOCKS_MIN: 0, MAP_BLOCKS_MAX: 6,   // всего блоков на старте (зеркально → чётное число)
   OBSTACLE_MIX: { brick: 0.6, steel: 0.15, water: 0.25 },
-  SHKVAL_SHOTS: 3, SHKVAL_DMG: 1,
-  RAIL_DMG: 2,
-  MORTAR_RANGE: Infinity, MORTAR_CENTER_DMG: 2, MORTAR_SPLASH_DMG: 1, MORTAR_FRIENDLY_FIRE: false,
-  FIRE_EVERY_TICKS: 2,
+  // Урон за ход у всех пушек одинаковый — % от макс. HP; разница только в типе удара
+  SHKVAL_SHOTS: 2,               // пулемёт: пуль за залп; залпы каждые FIRE_EVERY_TICKS тиков весь ход
+  SHKVAL_TURN_DMG_PCT: 50,       // пулемёт: суммарно за все попадания за ход (урон пули = 50% / пуль за ход)
+  RAIL_DMG_PCT: 50,              // рельса: за одно попадание
+  MORTAR_RANGE: Infinity, MORTAR_FRIENDLY_FIRE: false,
+  MORTAR_RADIUS: 1,              // радиус взрыва (1 = 3×3, 2 = 5×5)
+  MORTAR_CENTER_PCT: 50, MORTAR_EDGE_PCT: 10, // в эпицентре → у края взрыва (линейно)
+  FIRE_EVERY_TICKS: 1,
   // 'every' — каждые FIRE_EVERY_TICKS тиков; 'once' — 1 выстрел за ход, в последнем тике (после движения)
   FIRE_MODE: ['every', 'once', 'once'], // [Шквал, Рельса, Мортира]
   TOTAL_BUDGET: 100,
@@ -307,7 +311,7 @@ function updateVision(st) {
       if (e.alive && v[idx(e.x, e.y)]) ls[e.id] = { x: e.x, y: e.y, round: st.round, type: e.type, dir: e.dir, aim: e.aim };
       else if (ls[e.id]) {
         const g = ls[e.id];
-        if (!e.alive || v[idx(g.x, g.y)]) delete ls[e.id];
+        if (!e.alive) delete ls[e.id]; // помним последнее место, пока враг не найдётся снова
       }
     }
   }
@@ -356,6 +360,7 @@ function rayCells(t, dx, dy) {
   return out;
 }
 
+const pctHp = p => CONFIG.TANK_HP * p / 100;
 function damage(st, o, dmg, impacts, d) {
   if (o.hp <= 0) return;
   o.hp = Math.max(0, o.hp - dmg);
@@ -379,12 +384,15 @@ function fire(st, t, ev) {
   const foreign = k => st.type[k] === BRICK && st.owner[k] !== s;
   const shot = { t: "shot", id: t.id, side: s, kind: t.type, x: t.x, y: t.y, ux: dx / len, uy: dy / len, bullets: [] };
   if (t.type === SHKVAL) {
+    // весь урон пулемёта за ход делится на все его пули за этот ход
+    const bulletDmg = pctHp(CONFIG.SHKVAL_TURN_DMG_PCT) /
+      (Math.max(1, Math.floor(st.turnTicks / CONFIG.FIRE_EVERY_TICKS)) * CONFIG.SHKVAL_SHOTS);
     for (let i = 0; i < CONFIG.SHKVAL_SHOTS; i++) {
       const b = { cells: [], impacts: [] };
       for (let d = 0; d < ray.length; d++) {
         const [x, y] = ray[d], k = idx(x, y), o = tankAt(st, x, y);
         b.cells.push([x, y]);
-        if (o) { if (o.side !== s) damage(st, o, CONFIG.SHKVAL_DMG, b.impacts, d); break; }
+        if (o) { if (o.side !== s) damage(st, o, bulletDmg, b.impacts, d); break; }
         if (st.type[k] === STEEL) break;
         if (foreign(k)) { destroyBrick(st, k, b.impacts, d); break; }
       }
@@ -397,7 +405,7 @@ function fire(st, t, ev) {
       b.cells.push([x, y]);
       if (st.type[k] === STEEL) break;
       const o = tankAt(st, x, y);
-      if (o) damage(st, o, CONFIG.RAIL_DMG, b.impacts, d); // дружественный огонь тоже
+      if (o) damage(st, o, pctHp(CONFIG.RAIL_DMG_PCT), b.impacts, d); // дружественный огонь тоже
       if (foreign(k)) destroyBrick(st, k, b.impacts, d);
     }
     shot.bullets.push(b);
@@ -414,14 +422,15 @@ function fire(st, t, ev) {
     const [cx, cy] = b.cells[b.cells.length - 1];
     b.boom = [cx, cy];
     const d = b.cells.length - 1;
-    for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+    const R = CONFIG.MORTAR_RADIUS;
+    for (let oy = -R; oy <= R; oy++) for (let ox = -R; ox <= R; ox++) {
       const x = cx + ox, y = cy + oy;
       if (!inb(x, y)) continue;
       const k = idx(x, y);
       if (foreign(k)) destroyBrick(st, k, b.impacts, d);
       const o = tankAt(st, x, y);
       if (o && (o.side !== s || CONFIG.MORTAR_FRIENDLY_FIRE))
-        damage(st, o, ox === 0 && oy === 0 ? CONFIG.MORTAR_CENTER_DMG : CONFIG.MORTAR_SPLASH_DMG, b.impacts, d);
+        damage(st, o, pctHp(CONFIG.MORTAR_CENTER_PCT + (CONFIG.MORTAR_EDGE_PCT - CONFIG.MORTAR_CENTER_PCT) * Math.max(Math.abs(ox), Math.abs(oy)) / Math.max(1, R)), b.impacts, d);
     }
     shot.bullets.push(b);
   }
@@ -511,7 +520,7 @@ function stepTick(st) {
   updateVision(st);
   moveTanks(st, ev);
   updateVision(st);
-  const regular = st.globalTick % CONFIG.FIRE_EVERY_TICKS === 0;
+  const regular = st.tickInTurn % CONFIG.FIRE_EVERY_TICKS === 0;
   const lastTick = st.tickInTurn === st.turnTicks;
   const canFire = t => t.alive && (CONFIG.FIRE_MODE[t.type] === 'once' ? lastTick : regular);
   if (regular || lastTick) {
@@ -581,7 +590,7 @@ function botPlan(st, side = BOT) {
   const fy = side === PLAYER ? -1 : 1; // «вперёд» для этой стороны
   const mine = st.tanks.filter(t => t.alive && t.side === side);
   const seen = st.tanks.filter(t => t.alive && t.side !== side && vis[idx(t.x, t.y)]);
-  const ghosts = Object.values(st.lastSeen[side]);
+  const ghosts = Object.values(st.lastSeen[side]).filter(g => !vis[idx(g.x, g.y)]);
   const reserved = new Set();
   const holding = new Set();
   const zones = wallZones(st, side);
@@ -645,7 +654,6 @@ function botPlan(st, side = BOT) {
       }
     }
     if (goal < 0) {
-      const ghosts = Object.values(st.lastSeen[side]);
       let pt;
       if (ghosts.length) {
         pt = ghosts.reduce((a, g) => (Math.abs(g.x - t.x) + Math.abs(g.y - t.y) < Math.abs(a.x - t.x) + Math.abs(a.y - t.y) ? g : a));
@@ -845,7 +853,7 @@ function impact(im, side, now) {
       flashUntil[im.id] = now + 140;
       shake = Math.max(shake, t.side === PLAYER ? 9 : 6);
       emit(im.x, im.y, 10, { colors: ['#ffffff', '#fff3b0', '#ffcf5a'], speed: 4, g: 0.15, decay: 0.06, size: 0.08 });
-      fx.push({ type: 'text', x: im.x, y: im.y, text: '−' + im.dmg, color: t.side === PLAYER ? '#ff7a6a' : '#ffe27a', t0: now, dur: 800 });
+      fx.push({ type: 'text', x: im.x, y: im.y, text: '−' + Math.round(im.dmg), color: t.side === PLAYER ? '#ff7a6a' : '#ffe27a', t0: now, dur: 800 });
     }
   }
 }

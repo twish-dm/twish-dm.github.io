@@ -57,7 +57,9 @@ const CONFIG = {
   DRAW_PROX_MIN: 18,        // режимы рисования: зона детонации не меньше этой (½ зоны ракеты ПВО)
   DRAW_SAM_MUL: 1.5,        // режимы рисования: зона ракеты ПВО ×1.5
   ARC_DEF_DMG: 3,           // «Дуга + ПВО»: защитники получают ×3 урона
-  DRAW_START_R: 72,         // радиус вокруг стрелка, откуда можно начать рисовать путь
+  DRAW_START_R: 72,
+  REROUTE_MIN: 100,         // «Только рисование»: путь упёрся в стену, а дальше ещё столько px — ищем обход
+  REROUTE_NEAR: 60,         // стена ближе этого к концу пути — это и есть цель, обход не нужен         // радиус вокруг стрелка, откуда можно начать рисовать путь
   HITSTOP_MIN: 60, HITSTOP_MAX: 80,
   SHAKE_PER_DMG: 0.11, SHAKE_MAX: 1,
   CAM_MIN_ZOOM: 0.74, CAM_MAX_ZOOM: 1.06,
@@ -86,7 +88,7 @@ const W = CONFIG.W, H = CONFIG.H, DT = 1 / 60;
 const MODES = {
   drawpvo: { key: 'drawpvo', name: 'Рисование + ПВО', icon: '✍🛡', draw: true,  arc: false, pvo: true,  desc: 'Рисуешь путь снаряда пальцем, ставишь круг ПВО' },
   arcpvo:  { key: 'arcpvo',  name: 'Дуга + ПВО',      icon: '🎯🛡', draw: false, arc: true,  pvo: true,  desc: 'Тапаешь цель, тянешь точку дуги, ставишь круг ПВО' },
-  draw:    { key: 'draw',    name: 'Только рисование', icon: '✍',  draw: true,  arc: false, pvo: false, desc: 'Без ПВО и защитников: одни атакующие и пути пальцем' },
+  draw:    { key: 'draw',    name: 'Только рисование', icon: '✍',  draw: true,  arc: false, pvo: false, reroute: true, desc: 'Без ПВО и защитников: одни атакующие и пути пальцем' },
 };
 const FIXED_MODE = 'draw';   // в отдельных страницах режима здесь стоит его ключ — меню выбора нет
 let MODE = MODES[FIXED_MODE] || MODES.drawpvo;
@@ -150,6 +152,7 @@ function carve(cx, cy, r) {
     }
   }
   markDirty(xa, ya, xb + 1, yb + 1);
+  FOG.dirty = true;
 }
 function restoreRect(r) {   // ремонт: вернуть исходный камень в прямоугольнике
   const xa = Math.max(0, Math.floor(r.x)), xb = Math.min(W, Math.ceil(r.x + r.w));
@@ -370,7 +373,9 @@ function newGame(seed) {
     plan: [emptyPlan(), emptyPlan()], repeat: false,
     resolveT: 0, quietT: 0, result: null, reveal: null,
   };
-  G.F = buildWorld(rng);
+  G.F = buildWorld(rng); FOG.dirty = true;
+  G.fogRooms = G.F.ops.filter(o => o.t === 'clear' && o.w >= 30 && o.h >= 30).map(o => mirrorRect(o, 1));   // комнаты врага под фасадом
+  G.fogOpen = G.fogRooms.map(() => false);
   // состав: случайный, у бота такой же и зеркально расставлен
   const types = Object.keys(CONFIG.UNITS);
   const atkT = types.filter(t => CONFIG.UNITS[t].role === 'atk'), defT = types.filter(t => CONFIG.UNITS[t].role === 'def');
@@ -562,6 +567,128 @@ function smoothPath(raw) {
   for (let i = 1; i < dense.length; i += 2) dense[i] = Math.max(CONFIG.ARC_TOP, dense[i]);
   return resamplePath(dense, 4).map(v => Math.round(v * 10) / 10);
 }
+/* ---------- Обход стен: A* по сетке 8px (только «Только рисование») ---------- */
+const NAV_C = 8, NAV_COLS = Math.ceil(W / NAV_C), NAV_ROWS = Math.ceil(H / NAV_C), NAV_STONE = 60;
+const ownBox = side => expand(fortBox(side), 24);
+const wallAt = (x, y, own) => (solidAt(x, y) && !inRect(x, y, own)) || (y >= CONFIG.WATER_Y && !solidAt(x, y));
+// первая точка пути, где снаряд взорвётся о стену (бур проходит pierce px камня); -1 — не врезается
+function firstWallHit(pts, own, pierce, pad) {
+  let drilled = 0;
+  for (let i = 2; i < pts.length; i += 2) {   // шаг ≤2px — как у настоящего полёта (advanceProj)
+    const ax = pts[i - 2], ay = pts[i - 1], L = Math.hypot(pts[i] - ax, pts[i + 1] - ay), n = Math.max(1, Math.ceil(L / 2));
+    const px = pad ? -(pts[i + 1] - ay) / (L || 1) * pad : 0, py = pad ? (pts[i] - ax) / (L || 1) * pad : 0;   // запас сбоку: полёт чуть отличается от линии
+    for (let k = 1; k <= n; k++) {
+      const x = ax + (pts[i] - ax) * k / n, y = ay + (pts[i + 1] - ay) * k / n;
+      if (!wallAt(x, y, own) && !(pad && (wallAt(x + px, y + py, own) || wallAt(x - px, y - py, own)))) continue;
+      if (y >= CONFIG.WATER_Y && !solidAt(x, y)) return i;
+      drilled += L / n;
+      if (drilled >= (pierce || 0)) return i;
+    }
+  }
+  return -1;
+}
+function navGrid(own) {
+  const n = NAV_COLS * NAV_ROWS, solid = new Uint8Array(n), cost = new Float32Array(n);
+  for (let r = 0; r < NAV_ROWS; r++) for (let c = 0; c < NAV_COLS; c++) {
+    let sd = 0;
+    for (let a = 0; a < NAV_C && !sd; a += 2) for (let b = 0; b < NAV_C; b += 2) if (solidAt(c * NAV_C + a, r * NAV_C + b) && !inRect(c * NAV_C + a, r * NAV_C + b, own)) { sd = 1; break; }
+    solid[r * NAV_COLS + c] = sd;
+  }
+  for (let r = 0; r < NAV_ROWS; r++) for (let c = 0; c < NAV_COLS; c++) {
+    const i = r * NAV_COLS + c, cy = r * NAV_C + NAV_C / 2;
+    if (cy < CONFIG.ARC_TOP) { cost[i] = Infinity; continue; }
+    if (solid[i]) { cost[i] = NAV_STONE; continue; }
+    if (cy >= CONFIG.WATER_Y - 4) { cost[i] = Infinity; continue; }
+    let near = 0;   // держимся подальше от стен: 1 клетка — +4, 2 клетки — +1.5
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+      const rr2 = r + dr, cc = c + dc; if (rr2 < 0 || rr2 >= NAV_ROWS || cc < 0 || cc >= NAV_COLS || !solid[rr2 * NAV_COLS + cc]) continue;
+      near = Math.max(near, Math.max(Math.abs(dr), Math.abs(dc)) <= 1 ? 4 : 1.5);
+    }
+    cost[i] = 1 + near;
+  }
+  return { solid, cost };
+}
+function navAStar(cost, s, g) {
+  const n = cost.length, gs = new Float32Array(n).fill(Infinity), from = new Int32Array(n).fill(-1), closed = new Uint8Array(n);
+  const hf = [], hi = [];
+  const push = (f, i) => { let k = hf.length; hf.push(f); hi.push(i); while (k) { const p = (k - 1) >> 1; if (hf[p] <= hf[k]) break; [hf[p], hf[k]] = [hf[k], hf[p]]; [hi[p], hi[k]] = [hi[k], hi[p]]; k = p; } };
+  const pop = () => { const top = hi[0], lf = hf.pop(), li = hi.pop(); if (hf.length) { hf[0] = lf; hi[0] = li; let k = 0; for (;;) { const a = 2 * k + 1, b = a + 1; let m = k; if (a < hf.length && hf[a] < hf[m]) m = a; if (b < hf.length && hf[b] < hf[m]) m = b; if (m === k) break; [hf[m], hf[k]] = [hf[k], hf[m]]; [hi[m], hi[k]] = [hi[k], hi[m]]; k = m; } } return top; };
+  const gc = g % NAV_COLS, gr = (g / NAV_COLS) | 0, h = i => Math.hypot(i % NAV_COLS - gc, ((i / NAV_COLS) | 0) - gr);
+  gs[s] = 0; push(h(s), s);
+  while (hf.length) {
+    const i = pop(); if (closed[i]) continue; closed[i] = 1;
+    if (i === g) break;
+    const c = i % NAV_COLS, r = (i / NAV_COLS) | 0;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      if (!dr && !dc) continue;
+      const rr2 = r + dr, cc = c + dc; if (rr2 < 0 || rr2 >= NAV_ROWS || cc < 0 || cc >= NAV_COLS) continue;
+      const j = rr2 * NAV_COLS + cc; if (closed[j] || cost[j] === Infinity) continue;
+      const ng = gs[i] + cost[j] * (dr && dc ? 1.4142 : 1);
+      if (ng < gs[j]) { gs[j] = ng; from[j] = i; push(ng + h(j), j); }
+    }
+  }
+  if (from[g] < 0 && g !== s) return null;
+  const out = []; for (let i = g; i >= 0; i = from[i]) { out.push(i); if (i === s) break; }
+  return out.reverse();
+}
+// отрезок проходит по воздуху с запасом 4px от камня
+function navClear(ax, ay, bx, by, own) {
+  const L = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(L / 2)), nx = -(by - ay) / (L || 1) * 4, ny = (bx - ax) / (L || 1) * 4;
+  for (let k = 0; k <= n; k++) {
+    const x = ax + (bx - ax) * k / n, y = ay + (by - ay) * k / n;
+    if (y < CONFIG.ARC_TOP || wallAt(x, y, own) || wallAt(x + nx, y + ny, own) || wallAt(x - nx, y - ny, own)) return false;
+  }
+  return true;
+}
+// путь врезается в стену, а нарисован ещё далеко дальше — строим обход до конца пути
+function needsReroute(path, own, pierce, pad) {
+  const h = firstWallHit(path, own, pierce, pad); if (h < 0) return -1;
+  const n = path.length, ex = path[n - 2], ey = path[n - 1];
+  if (Math.hypot(path[h] - ex, path[h + 1] - ey) < CONFIG.REROUTE_NEAR) return -1;
+  let rest = 0; for (let i = h + 2; i < n; i += 2) rest += Math.hypot(path[i] - path[i - 2], path[i + 1] - path[i - 1]);
+  return rest >= CONFIG.REROUTE_MIN ? h : -1;
+}
+function reroutePath(path, side, cardType) {
+  const own = ownBox(side), pierce = CONFIG.CARDS[cardType].pierce || 0;
+  const h = needsReroute(path, own, pierce); if (h < 0) return null;
+  const n = path.length, ex = path[n - 2], ey = path[n - 1];
+  // откатываемся от стены на ~40px и оттуда ищем путь
+  let b = h, back = 0;
+  while (b > 0 && (back < 40 || wallAt(path[b], path[b + 1], own))) { back += Math.hypot(path[b] - path[b - 2], path[b + 1] - path[b - 1]); b -= 2; }
+  const sx = path[b], sy = path[b + 1];
+  const cell = (x, y) => clamp(Math.floor(y / NAV_C), 0, NAV_ROWS - 1) * NAV_COLS + clamp(Math.floor(x / NAV_C), 0, NAV_COLS - 1);
+  const nav = navGrid(own);
+  const s = cell(sx, sy), g = cell(ex, ey);
+  const save = nav.cost[s]; nav.cost[s] = 1;
+  const cells = navAStar(nav.cost, s, g); nav.cost[s] = save;
+  if (!cells) return null;
+  // воздушная часть до первой клетки камня, потом прямо к цели
+  const air = [sx, sy];
+  let stone = -1;
+  for (let k = 1; k < cells.length; k++) {
+    if (nav.solid[cells[k]]) { stone = k; break; }
+    air.push((cells[k] % NAV_COLS) * NAV_C + NAV_C / 2, ((cells[k] / NAV_COLS) | 0) * NAV_C + NAV_C / 2);
+  }
+  // натягиваем нить: выкидываем лишние углы, пока отрезок идёт по воздуху
+  const pull = [air[0], air[1]];
+  for (let i = 0; i < air.length - 2;) {
+    let j = air.length - 2;
+    while (j > i + 2 && !navClear(air[i], air[i + 1], air[j], air[j + 1], own)) j -= 2;
+    pull.push(air[j], air[j + 1]); i = j;
+  }
+  if (stone >= 0) pull.push((cells[stone] % NAV_COLS) * NAV_C + NAV_C / 2, ((cells[stone] / NAV_COLS) | 0) * NAV_C + NAV_C / 2);
+  if (Math.hypot(pull[pull.length - 2] - ex, pull[pull.length - 1] - ey) > 1) pull.push(ex, ey);
+  // дробим ломаную, не теряя её углов (иначе узкий проход срезается)
+  const dens = (q, st) => { const o = [q[0], q[1]]; for (let i = 2; i < q.length; i += 2) { const L = Math.hypot(q[i] - q[i - 2], q[i + 1] - q[i - 1]), m = Math.max(1, Math.ceil(L / st)); for (let k = 1; k <= m; k++) o.push(q[i - 2] + (q[i] - q[i - 2]) * k / m, q[i - 1] + (q[i + 1] - q[i - 1]) * k / m); } return o; };
+  const poly = path.slice(0, b).concat(dens(pull, 12));
+  // цель может быть замурована — тогда обход хорош, если взрыв заметно ближе к цели, чем был
+  const d0 = Math.hypot(path[h] - ex, path[h + 1] - ey);
+  const good = q => { const k = firstWallHit(q, own, pierce, 2); return k < 0 || (needsReroute(q, own, pierce, 2) >= 0 ? Math.hypot(q[k] - ex, q[k + 1] - ey) < d0 - 30 : true); };
+  let out = smoothPath(poly);
+  if (!good(out)) out = dens(path.slice(0, b).concat(pull), 4).map(v => Math.round(v * 10) / 10);   // сглаживание срезало угол — берём ломаную
+  if (!good(out)) return null;
+  return { path: out, hx: path[h], hy: path[h + 1], orig: path.slice(0, h + 2) };
+}
 function pathLength(pts) { let L = 0; for (let i = 2; i < pts.length; i += 2) L += Math.hypot(pts[i] - pts[i - 2], pts[i + 1] - pts[i - 1]); return L; }
 
 // снаряд вылетает из самого юнита (из его оружия); свою крепость пролетает насквозь
@@ -587,7 +714,7 @@ function makeProjectile(side, cardType, target, aim, delay, unit, via) {
 }
 function hitUnit(x, y, attackerSide) {
   const S = G.sides[1 - attackerSide];
-  for (const u of S.units) if (u.alive && x > u.x - 8 && x < u.x + 8 && y > u.y - 26 && y < u.y) return u;
+  for (const u of S.units) if (u.alive && !(FOG.preview && !unitSeen(u)) && x > u.x - 8 && x < u.x + 8 && y > u.y - 26 && y < u.y) return u;
   return null;
 }
 // один шаг полёта; общая функция для симуляции и превью
@@ -617,13 +744,64 @@ function predictPath(side, cardType, target, unit, via) {
   p.tunnel = null;
   const pts = [p.x, p.y];
   let res = null, guard = 0, drillStart = null;
-  while (!res && guard++ < 900) {
-    const before = p.drilled;
-    res = advanceProj(p);
-    if (p.drilled > 0 && before === 0) drillStart = { x: p.x, y: p.y };
-    pts.push(p.x, p.y);
-  }
+  FOG.preview = side === 0;   // превью игрока не знает о спрятанных врагах
+  try {
+    while (!res && guard++ < 900) {
+      const before = p.drilled;
+      res = advanceProj(p);
+      if (p.drilled > 0 && before === 0) drillStart = { x: p.x, y: p.y };
+      pts.push(p.x, p.y);
+    }
+  } finally { FOG.preview = false; }
   return { pts, x: p.x, y: p.y, res, drillStart };
+}
+
+/* ---------- Фасад и туман: комнаты врага закрыты внешней стеной ----------
+   Комната открывается, когда в неё залетел наш снаряд или когда пробита стена:
+   заливка от наружного воздуха; из «внешнего» воздуха (окна) в комнату не пройти —
+   только через разрушенный камень (был в исходной маске, теперь пусто). */
+const FOG = { dirty: true, preview: false };
+function openRoom(i, how) {
+  if (G.fogOpen[i]) return;
+  G.fogOpen[i] = true;
+  emit('roomOpen', { r: G.fogRooms[i], how });
+}
+function computeFog() {
+  FOG.dirty = false;
+  if (!G || !G.fogRooms || G.fogOpen.every(v => v)) return;
+  const side = 1, b = expand(fortBox(side), 30);
+  const x0 = Math.max(0, b.x), y0 = Math.max(0, b.y), x1 = Math.min(W, b.x + b.w), y1 = Math.min(H, b.y + b.h), bw = x1 - x0, bh = y1 - y0;
+  const rooms = G.fogRooms;
+  const cls = new Uint8Array(bw * bh), reach = new Uint8Array(bw * bh), q = new Int32Array(bw * bh);   // 0 камень, 1 внешний воздух, 2 комната, 3 пробитый камень
+  let qn = 0;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const gi = (y + y0) * W + x + x0, i = y * bw + x;
+    if (TR.mask[gi]) continue;
+    if (TR.orig[gi]) cls[i] = 3;
+    else if (rooms.some(r => inRect(x + x0, y + y0, r))) cls[i] = 2;
+    else { cls[i] = 1; reach[i] = 1; q[qn++] = i; }
+  }
+  for (let h = 0; h < qn; h++) {
+    const i = q[h], c = cls[i], x = i % bw;
+    const nb = [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, i - bw, i + bw];
+    for (const j of nb) {
+      if (j < 0 || j >= bw * bh || reach[j] || !cls[j]) continue;
+      if (c === 1 && cls[j] === 2) continue;   // окно — не пролом
+      reach[j] = 1; q[qn++] = j;
+      if (cls[j] === 2) { const gx = j % bw + x0, gy = ((j / bw) | 0) + y0; rooms.forEach((r, k) => { if (!G.fogOpen[k] && inRect(gx, gy, r)) openRoom(k, 'wall'); }); }
+    }
+  }
+}
+// наш снаряд залетел в закрытую комнату — она открывается
+function fogTouch(p) {
+  if (p.side !== 0 || !G.fogRooms) return;
+  G.fogRooms.forEach((r, k) => { if (!G.fogOpen[k] && inRect(p.x, p.y, r)) openRoom(k, 'shot'); });
+}
+function unitSeen(u) {
+  if (u.side === 0 || !G || G.phase === 'over' || !G.fogRooms) return true;
+  if (FOG.dirty) computeFog();
+  const x = u.x, y = u.y - 14;
+  return !G.fogRooms.some((r, k) => !G.fogOpen[k] && inRect(x, y, r));
 }
 
 /* ---------- Взрыв и урон ---------- */
@@ -734,6 +912,7 @@ function stepProjectile(p) {
   }
   if (!p.domeDone) planIntercept(p);
   const res = advanceProj(p);
+  fogTouch(p);
   stepDefense(p);
   if (p.state !== 'fly' || !res) return;
   if (res === 'water') { p.state = 'dead'; emit('splash', { x: p.x, y: CONFIG.WATER_Y, big: false }); return; }
@@ -1178,6 +1357,12 @@ function onEvent(e) {
     }
     case 'explode': fxExplosion(e); break;
     case 'tunnel': for (let i = 0; i < e.pts.length; i += 6) for (let k = 0; k < 3; k++) part({ x: e.pts[i], y: e.pts[i + 1], vx: rnd(-60, 60), vy: rnd(-80, 0), g: 600, life: 0.6, max: 0.6, size: rnd(2, 4), color: '#8a8378', kind: 'rock', collide: true }); break;
+    case 'roomOpen': {
+      const r = e.r;
+      for (let i = 0; i < 26; i++) part({ x: rnd(r.x, r.x + r.w), y: rnd(r.y, r.y + r.h), vx: rnd(-40, 40), vy: rnd(-60, 10), g: 300, drag: 1, life: rnd(0.5, 0.9), max: 0.9, size: rnd(2, 5), color: Math.random() < 0.5 ? '#8a8276' : '#5d574e', kind: 'dot' });
+      wtext(r.x + r.w / 2, r.y + 12, e.how === 'shot' ? 'Залетели внутрь!' : 'Стена пробита!', { size: 18, color: '#ffd27a', life: 1.2 });
+      break;
+    }
     case 'hurt': {
       const u = e.u, r = u.r;
       r.flash = 0.14; r.sq = 0.45; r.sqv = 0; r.bvy = -120 - e.dmg * 30; r.trailWait = 0.35;
@@ -1446,6 +1631,62 @@ function drawWater(front) {
     ctx.stroke();
   }
 }
+// внешняя сторона вражеского замка: кирпич, бойницы, знамя; гаснет, когда комнату открыли
+function paintFacade(r, tower) {
+  const c = mkCanvas(r.w, r.h).getContext('2d'), w = r.w, h = r.h;
+  paintBricks(c, { x: 0, y: 0, w, h }, tower ? 'tower' : 'brick', false);
+  c.fillStyle = 'rgba(20,16,28,0.16)'; c.fillRect(0, 0, w, h);
+  // карниз сверху и цоколь снизу
+  c.fillStyle = '#8d867a'; c.fillRect(0, 0, w, 5); c.fillStyle = 'rgba(0,0,0,0.35)'; c.fillRect(0, 5, w, 2);
+  c.fillStyle = '#6e685f'; c.fillRect(0, h - 6, w, 6); c.fillStyle = 'rgba(255,255,255,0.12)'; c.fillRect(0, h - 6, w, 1);
+  // тень по краям — фасад утоплен между стенами
+  for (const [x0, d] of [[0, 1], [w, -1]]) { const g = c.createLinearGradient(x0, 0, x0 + d * 10, 0); g.addColorStop(0, 'rgba(0,0,0,0.4)'); g.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = g; c.fillRect(d > 0 ? 0 : w - 10, 0, 10, h); }
+  // бойницы / арочные окна
+  const slit = (x, y, ww, hh) => {
+    c.fillStyle = '#5f594f'; rrc(c, x - 3, y - 3, ww + 6, hh + 6, ww / 2 + 3); c.fill();
+    c.fillStyle = '#0d0b14'; rrc(c, x, y, ww, hh, ww / 2); c.fill();
+    c.fillStyle = 'rgba(255,190,110,0.25)'; c.fillRect(x + ww / 2 - 1, y + hh * 0.35, 2, hh * 0.4);
+    c.fillStyle = '#8d867a'; c.fillRect(x - 4, y + hh + 2, ww + 8, 3);
+  };
+  if (tower || w < 120) {
+    const ww = Math.min(18, w * 0.3), hh = Math.min(h * 0.45, 40);
+    slit(w / 2 - ww / 2, h * 0.28, ww, hh);
+  } else {
+    const n = Math.max(2, Math.floor(w / 62)), hh = Math.min(30, h * 0.42);
+    for (let i = 0; i < n; i++) {
+      const x = (i + 0.5) * w / n;
+      if (n >= 3 && i === Math.floor(n / 2)) continue;   // середина — под знамя
+      slit(x - 5, h * 0.3, 10, hh);
+    }
+    if (n >= 3) {   // знамя врага
+      const bx = w / 2 - 14, bh = Math.min(h - 18, 62);
+      c.fillStyle = '#3a2a20'; c.fillRect(bx - 4, 6, 36, 4);
+      c.fillStyle = '#c0453a'; c.beginPath(); c.moveTo(bx, 10); c.lineTo(bx + 28, 10); c.lineTo(bx + 28, 10 + bh); c.lineTo(bx + 14, 10 + bh - 10); c.lineTo(bx, 10 + bh); c.closePath(); c.fill();
+      c.fillStyle = 'rgba(0,0,0,0.25)'; c.fillRect(bx + 22, 10, 6, bh - 4);
+      c.fillStyle = '#f0c75a'; c.beginPath(); c.arc(bx + 14, 10 + bh * 0.42, 7, 0, 7); c.fill();
+      c.fillStyle = '#c0453a'; c.beginPath(); c.arc(bx + 14, 10 + bh * 0.42, 3.5, 0, 7); c.fill();
+    }
+  }
+  return c.canvas;
+}
+function rrc(c, x, y, w, h, r) { r = Math.min(r, w / 2, h / 2); c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+function drawFacade() {
+  if (!G.fogRooms) return;
+  if (FOG.dirty) computeFog();
+  if (!R.facade || R.facade.seed !== G.seed || R.facade.n !== G.fogRooms.length) {
+    R.facade = { seed: G.seed, n: G.fogRooms.length, cv: G.fogRooms.map(r => paintFacade(r, r.y + r.h <= G.F.body.y + 1)), a: G.fogRooms.map(() => 1) };
+  }
+  const F = R.facade, over = G.phase === 'over';
+  G.fogRooms.forEach((r, k) => {
+    const open = G.fogOpen[k] || over;
+    F.a[k] = open ? Math.max(0, F.a[k] - 1 / 24) : 1;
+    if (F.a[k] <= 0) return;
+    ctx.save(); ctx.globalAlpha = F.a[k];
+    // открывается — фасад чуть «осыпается» вниз
+    ctx.drawImage(F.cv[k], r.x, r.y + (1 - F.a[k]) * 10);
+    ctx.restore();
+  });
+}
 function drawZones() {
   if (G.phase !== 'plan') return;
   const pl = G.plan[0];
@@ -1490,6 +1731,12 @@ function drawZones() {
 }
 function drawPreview() {
   if (G.phase !== 'plan') return;
+  if (R.reroute && R.time - R.reroute.t0 < 1.6) {   // старый путь, который упирался в стену, гаснет
+    const d = R.reroute.pts, a = 1 - (R.time - R.reroute.t0) / 1.6;
+    ctx.save(); ctx.strokeStyle = `rgba(255,90,74,${0.8 * a})`; ctx.lineWidth = 3; ctx.setLineDash([6, 6]);
+    ctx.beginPath(); for (let i = 0; i < d.length; i += 2) i ? ctx.lineTo(d[i], d[i + 1]) : ctx.moveTo(d[i], d[i + 1]); ctx.stroke();
+    ctx.restore();
+  }
   const pl = G.plan[0];
   if (!pl.card) return;
   const c = CONFIG.CARDS[pl.card.type];
@@ -1506,6 +1753,13 @@ function drawPreview() {
       ctx.strokeStyle = 'rgba(140,215,255,0.8)'; ctx.fillStyle = 'rgba(140,215,255,0.12)'; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
       ctx.beginPath(); ctx.arc(ex, ey, cardProx(pl.card.type), 0, 7); ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
     } else {
+      if (G.mode.reroute && d.length > 4) {   // где линия упрётся в стену — если до конца ещё далеко, будет обход
+        const own = ownBox(0), h = firstWallHit(d, own, CONFIG.CARDS[pl.card.type].pierce || 0);
+        if (h >= 0 && Math.hypot(d[h] - ex, d[h + 1] - ey) >= CONFIG.REROUTE_NEAR) {
+          ctx.strokeStyle = '#9fe8ff'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(d[h], d[h + 1], 9, 0, 7); ctx.stroke();
+          ctx.font = '700 12px system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#9fe8ff'; ctx.fillText('стена → обход', d[h], d[h + 1] - 14);
+        }
+      }
       const ok = zoneAt(1, ex, ey) >= 0;
       ctx.fillStyle = ok ? '#ff5a4a' : 'rgba(255,255,255,0.6)'; ctx.beginPath(); ctx.arc(ex, ey, 7, 0, 7); ctx.fill();
     }
@@ -1568,7 +1822,7 @@ function drawPreview() {
     }
     // ожидаемый урон по юнитам
     for (const u of G.sides[1].units) {
-      if (!u.alive) continue;
+      if (!u.alive || !unitSeen(u)) continue;
       const d = Math.max(0, Math.hypot(u.x - pr.x, u.y - 13 - pr.y) - 8);
       if (d <= c.R) {
         const dmg = Math.max(1, Math.round(c.dmg * CONFIG.DMG_MUL * (1 - d / c.R))) * unitDmgMul(u);
@@ -1686,7 +1940,7 @@ function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x 
 function drawUnits() {
   const pl = G.plan[0];
   for (const S of G.sides) for (const u of S.units) {
-    if (!u.alive) continue;
+    if (!u.alive || !unitSeen(u)) continue;
     const r = u.r;
     const bob = Math.sin(R.time * 3 + r.ph) * 0.8;
     const sx = 1 + r.sq * 0.6, sy = 1 - r.sq * 0.5;
@@ -1935,6 +2189,7 @@ const BTN = {
   fight: { x: 1080, y: 630, w: 180, h: 70 },
   newb: { x: 12, y: 36, w: 118, h: 30 },
   sound: { x: 1224, y: 10, w: 46, h: 40 },
+  full: { x: 1172, y: 10, w: 46, h: 40 },
 };
 const CARD_W = 100, CARD_H = 132;
 function handSlot(i) { const n = CONFIG.HAND_SIZE, gap = 12, tw = n * CARD_W + (n - 1) * gap; return { x: W / 2 - tw / 2 + i * (CARD_W + gap), y: H - CARD_H - 8 }; }
@@ -1991,6 +2246,7 @@ function drawHUD() {
   drawButton(BTN.newb, 'Новый бой', { size: 14, c1: '#5a6b94', c2: '#33405e' });
   if (!FIXED_MODE) { ctx.font = '800 14px system-ui,sans-serif'; const t = G.mode.icon + ' ' + G.mode.name; pill(BTN.newb.x + (ctx.measureText(t).width + 18) / 2, BTN.newb.y + BTN.newb.h + 18, t, '#ffd27a'); ctx.textBaseline = 'alphabetic'; }
   drawButton(BTN.sound, SFX.on ? '🔊' : '🔇', { size: 20, c1: '#5a6b94', c2: '#33405e' });
+  if (FS.can) drawButton(BTN.full, FS.on() ? '⤡' : '⛶', { size: 22, c1: '#5a6b94', c2: '#33405e' });
   // таймер
   if (G.phase === 'plan') {
     const turnS = 'Ход ' + G.turn + ' / ' + CONFIG.MAX_TURNS;
@@ -2175,6 +2431,7 @@ function render() {
   drawWater(false);
   ctx.drawImage(TR.bdCv, 0, 0);
   ctx.drawImage(TR.compCv, 0, 0);
+  drawFacade();
   drawZones();
   if (G.phase === 'plan' && G.plan[0].def != null) drawCover(0, makeDome(0, G.plan[0].def), true);
   for (let s = 0; s < 2; s++) if (G.domes[s]) drawCover(s, G.domes[s], false);
@@ -2190,6 +2447,25 @@ function render() {
 }
 
 /* ---------- Ввод (Pointer Events) ---------- */
+// полный экран (там, где браузер его умеет; на iPhone кнопки нет)
+const FS = {
+  el: document.documentElement,
+  get can() { return !!(this.el.requestFullscreen || this.el.webkitRequestFullscreen); },
+  on() { return !!(document.fullscreenElement || document.webkitFullscreenElement); },
+  toggle() {
+    try {
+      if (this.on()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      else {
+        const r = (this.el.requestFullscreen || this.el.webkitRequestFullscreen).call(this.el, { navigationUI: 'hide' });
+        const lock = () => { try { const o = screen.orientation; if (o && o.lock) o.lock('landscape').catch(() => {}); } catch (_) {} };
+        if (r && r.then) r.then(lock).catch(() => {}); else lock();
+      }
+    } catch (_) {}
+  },
+};
+document.addEventListener('fullscreenchange', () => setTimeout(resize, 50));
+document.addEventListener('webkitfullscreenchange', () => setTimeout(resize, 50));
+window.addEventListener('keydown', e => { if ((e.key === 'f' || e.key === 'F' || e.key === 'а' || e.key === 'А') && FS.can) FS.toggle(); });
 function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H }; }
 const hit = (p, b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
 function cardIndexAt(p) {
@@ -2203,6 +2479,7 @@ function cardIndexAt(p) {
 function onDown(p) {
   SFX.init();
   if (hit(p, BTN.sound)) { SFX.on = !SFX.on; SFX.click(); return; }
+  if (FS.can && hit(p, BTN.full)) { SFX.click(); FS.toggle(); return; }
   if (R.menu) {
     const b = MENU_BTN.find(b => hit(p, b));
     if (b) pickMode(b.k);
@@ -2255,7 +2532,14 @@ function finishDraw(endW) {
   const z = zoneAt(1, ex, ey);
   if (zoneAt(0, ex, ey) >= 0 || inRect(ex, ey, fortBox(0))) { wtext(ex, ey - 20, 'Веди путь от своей крепости к врагу', { size: 16, color: '#ffe2a0', life: 1.3 }); SFX.tick(false); return; }
   const S = shotOrigin(pl.card.unit, 0);
-  const path = smoothPath([S.x, S.y].concat(raw));
+  let path = smoothPath([S.x, S.y].concat(raw));
+  if (G.mode.reroute) {
+    const rp = reroutePath(path, 0, pl.card.type);
+    if (rp && pathLength(rp.path) <= CONFIG.PATH_MAX) {
+      path = rp.path; R.reroute = { pts: rp.orig, t0: R.time };
+      wtext(rp.hx, rp.hy - 18, '↻ Обход стены', { size: 16, color: '#9fe8ff', life: 1.3 });
+    }
+  }
   if (pathLength(path) > CONFIG.PATH_MAX) { wtext(ex, ey - 20, 'Слишком длинный путь', { size: 16, color: '#ffe2a0', life: 1.3 }); SFX.tick(false); return; }
   pl.path = path; pl.via = null; pl.traj = 'path';
   if (CONFIG.CARDS[pl.card.type].zone && z >= 0) { pl.zone = z; pl.target = null; }

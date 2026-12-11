@@ -90,15 +90,15 @@ const CONFIG = {
   MAP_BLOCKS_MIN: 0, MAP_BLOCKS_MAX: 6,   // всего блоков на старте (зеркально → чётное число)
   OBSTACLE_MIX: { brick: 0.6, steel: 0.15, water: 0.25 },
   // Урон за ход у всех пушек одинаковый — % от макс. HP; разница только в типе удара
-  SHKVAL_SHOTS: 2,               // пулемёт: пуль за залп; залпы каждые FIRE_EVERY_TICKS тиков весь ход
-  SHKVAL_TURN_DMG_PCT: 50,       // пулемёт: суммарно за все попадания за ход (урон пули = 50% / пуль за ход)
+  SHKVAL_SHOTS: 2,               // пулемёт: пуль в одной очереди
+  SHKVAL_VOLLEYS: 5,             // пулемёт: очередей за ход — всегда столько, как бы долго ни шёл ход
+  SHKVAL_TURN_DMG_PCT: 50,       // пулемёт: суммарно за все попадания за ход (урон пули = 50% / все пули хода)
   RAIL_DMG_PCT: 50,              // рельса: за одно попадание
   MORTAR_RANGE: Infinity, MORTAR_FRIENDLY_FIRE: false,
   MORTAR_RADIUS: 1,              // радиус взрыва (1 = 3×3, 2 = 5×5)
   MORTAR_CENTER_PCT: 50, MORTAR_EDGE_PCT: 10, // в эпицентре → у края взрыва (линейно)
-  FIRE_EVERY_TICKS: 1,
-  // 'every' — каждые FIRE_EVERY_TICKS тиков; 'once' — 1 выстрел за ход, в последнем тике (после движения)
-  FIRE_MODE: ['every', 'once', 'once'], // [Шквал, Рельса, Мортира]
+  // 'volleys' — SHKVAL_VOLLEYS очередей за ход, равномерно по ходу; 'once' — 1 выстрел за ход, в последнем тике
+  FIRE_MODE: ['volleys', 'once', 'once'], // [Пулемёт, Рельса, Мортира]
   TOTAL_BUDGET: 100,
   // Стены нельзя ставить ближе WALL_ZONE клеток к известному врагу (видимому или призраку).
   // Радиус = d × WALL_ZONE_FACTOR (вверх), в пределах [MIN..MAX]; d — расстояние от врага до ближайшего нашего танка
@@ -385,8 +385,7 @@ function fire(st, t, ev) {
   const shot = { t: "shot", id: t.id, side: s, kind: t.type, x: t.x, y: t.y, ux: dx / len, uy: dy / len, bullets: [] };
   if (t.type === SHKVAL) {
     // весь урон пулемёта за ход делится на все его пули за этот ход
-    const bulletDmg = pctHp(CONFIG.SHKVAL_TURN_DMG_PCT) /
-      (Math.max(1, Math.floor(st.turnTicks / CONFIG.FIRE_EVERY_TICKS)) * CONFIG.SHKVAL_SHOTS);
+    const bulletDmg = pctHp(CONFIG.SHKVAL_TURN_DMG_PCT) / (volleysInTurn(st) * CONFIG.SHKVAL_SHOTS);
     for (let i = 0; i < CONFIG.SHKVAL_SHOTS; i++) {
       const b = { cells: [], impacts: [] };
       for (let d = 0; d < ray.length; d++) {
@@ -513,6 +512,13 @@ function beginTurn(st, cmds) {
   return ev;
 }
 
+// Очереди пулемёта: ровно min(SHKVAL_VOLLEYS, тиков хода) за ход, равномерно, последняя — в последнем тике
+const volleysInTurn = st => Math.max(1, Math.min(CONFIG.SHKVAL_VOLLEYS, st.turnTicks));
+const volleyTick = (st, i) => {
+  const V = volleysInTurn(st), T = st.turnTicks;
+  return Math.floor(i * V / T) > Math.floor((i - 1) * V / T);
+};
+
 function stepTick(st) {
   const ev = [];
   if (st.result) return ev;
@@ -520,12 +526,12 @@ function stepTick(st) {
   updateVision(st);
   moveTanks(st, ev);
   updateVision(st);
-  const regular = st.tickInTurn % CONFIG.FIRE_EVERY_TICKS === 0;
+  const regular = volleyTick(st, st.tickInTurn);
   const lastTick = st.tickInTurn === st.turnTicks;
   const canFire = t => t.alive && (CONFIG.FIRE_MODE[t.type] === 'once' ? lastTick : regular);
   if (regular || lastTick) {
     const P = st.tanks.filter(t => canFire(t) && t.side === PLAYER), B = st.tanks.filter(t => canFire(t) && t.side === BOT);
-    const [A, Z] = (st.globalTick / CONFIG.FIRE_EVERY_TICKS) % 2 ? [P, B] : [B, P]; // чередуем, кто первый
+    const [A, Z] = st.globalTick % 2 ? [P, B] : [B, P]; // чередуем, кто первый
     for (let i = 0; i < Math.max(A.length, Z.length); i++) {
       if (A[i]) fire(st, A[i], ev);
       if (Z[i]) fire(st, Z[i], ev);
